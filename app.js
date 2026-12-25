@@ -48,8 +48,14 @@
     wsClientId: null,
     extConnected: false,
     httpPollTimer: null,
-    lastEventSeq: 0
+    lastEventSeq: 0,
+    peers: new Map(),
+    remoteScreenOwnerId: null
   };
+
+  function myPeerId() {
+    return state.wsConnected && state.wsClientId ? state.wsClientId : state.user.id;
+  }
 
   // Pont Chrome Extension (Manifest V3) — synchronise Netflix, Disney+, Prime, beIN, Sky
   function postToExtension(payload) {
@@ -139,10 +145,17 @@
   }
 
   function handleIncomingSyncEvent(msg) {
-    if (!msg || msg.senderId === state.user.id) return;
+    if (!msg || msg.senderId === myPeerId() || msg.senderId === state.user.id) return;
     if (!state.activeRoom || msg.roomId !== state.activeRoom.id) return;
 
-    if (msg.type === 'chat' && msg.entry) {
+    if (msg.type === 'webrtc_signal') {
+      if (msg.targetId && msg.targetId !== myPeerId()) return;
+      if (msg.fromId || msg.senderId) {
+        handleWebRtcSignal(msg.fromId || msg.senderId, msg.data);
+      }
+    } else if (msg.type === 'media_state') {
+      applyRemoteMediaState(msg);
+    } else if (msg.type === 'chat' && msg.entry) {
       state.messages.push(msg.entry);
       renderChat();
     } else if (msg.type === 'reaction') {
@@ -202,19 +215,23 @@
     const realMembers = Array.isArray(rawMembers) ? rawMembers : (rawMembers ? [rawMembers] : []);
     if (realMembers.length === 0 || !state.activeRoom) return;
     const simOnly = state.participants.filter((p) => p.id.startsWith('sim-'));
-    const realList = realMembers.map((m) => ({
-      id: m.id,
-      name: m.name + (m.isAdmin && !String(m.name).includes('(Admin)') ? ' (Admin)' : ''),
-      rawName: m.name,
-      color: m.color || '#38BDF8',
-      isSelf: m.id === state.user.id,
-      isAdmin: Boolean(m.isAdmin),
-      camOn: false,
-      micOn: false,
-      mutedByAdmin: false,
-      speaking: false
-    }));
-    // Ensure self is always present
+    const prevById = new Map(state.participants.map((p) => [p.id, p]));
+    const realList = realMembers.map((m) => {
+      const isSelf = m.id === state.user.id;
+      const prev = prevById.get(m.id);
+      return {
+        id: m.id,
+        name: m.name + (m.isAdmin && !String(m.name).includes('(Admin)') ? ' (Admin)' : ''),
+        rawName: m.name,
+        color: m.color || '#38BDF8',
+        isSelf,
+        isAdmin: Boolean(m.isAdmin),
+        camOn: isSelf ? state.camOn : Boolean(prev?.camOn ?? m.camOn),
+        micOn: isSelf ? state.micOn : Boolean(prev?.micOn ?? m.micOn),
+        mutedByAdmin: Boolean(prev?.mutedByAdmin),
+        speaking: isSelf ? Boolean(prev?.speaking) : Boolean(prev?.speaking ?? m.speaking)
+      };
+    });
     if (!realList.some((m) => m.isSelf)) {
       realList.unshift({
         id: state.user.id,
@@ -229,9 +246,11 @@
         speaking: false
       });
     }
-    const prevRealCount = state.participants.filter((p) => !p.id.startsWith('sim-')).length;
+    const prevIds = state.participants.filter((p) => !p.id.startsWith('sim-')).map((p) => p.id).join(',');
+    const nextIds = realList.map((p) => p.id).join(',');
     state.participants = [...realList, ...simOnly];
-    if (realList.length !== prevRealCount) {
+    syncPeersWithMembers(realList);
+    if (prevIds !== nextIds) {
       renderTiles();
       renderMembers();
     }
@@ -284,7 +303,7 @@
           handleIncomingSyncEvent(item.payload);
         }
       } catch (_) {}
-    }, 1200);
+    }, 550);
   }
 
   function updateServerBadge() {
@@ -386,6 +405,14 @@
         if (Array.isArray(msg.members)) {
           applyServerMembers(msg.members);
         }
+        if (msg.room.streamState && msg.room.streamState.mode && msg.room.streamState.mode !== 'demo') {
+          applyStreamSource(msg.room.streamState.mode, msg.room.streamState.url || '', msg.room.streamState.label || '', false);
+        }
+        return;
+      }
+
+      if (msg.type === 'webrtc_signal' && msg.fromId) {
+        handleWebRtcSignal(msg.fromId, msg.data);
         return;
       }
 
@@ -393,6 +420,8 @@
 
       if (msg.type === 'members_updated' && Array.isArray(msg.members)) {
         applyServerMembers(msg.members);
+      } else if (msg.type === 'media_state') {
+        applyRemoteMediaState(msg);
       } else if (msg.type === 'chat' && msg.entry) {
         state.messages.push(msg.entry);
         renderChat();
@@ -430,8 +459,322 @@
       ...m,
       isSelf: m.id === state.wsClientId
     }));
+    syncPeersWithMembers(state.participants);
     renderTiles();
     renderMembers();
+  }
+
+  function applyRemoteMediaState(msg) {
+    const pid = msg.memberId || msg.fromId || msg.clientId || msg.senderId;
+    if (!pid || pid === myPeerId()) return;
+    const p = state.participants.find((x) => x.id === pid);
+    if (!p) return;
+    if (typeof msg.camOn === 'boolean') p.camOn = msg.camOn;
+    if (typeof msg.micOn === 'boolean') p.micOn = msg.micOn;
+    if (typeof msg.speaking === 'boolean') p.speaking = msg.speaking;
+    renderTiles();
+  }
+
+  // ============ WEBRTC P2P (CAMERA / MICRO / PARTAGE D'ÉCRAN EN DIRECT) ============
+  const RTC_CONFIG = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' }
+    ]
+  };
+
+  function getLocalStreamMeta() {
+    return {
+      camStreamId: state.localStream ? state.localStream.id : null,
+      screenStreamId: state.screenStream ? state.screenStream.id : null
+    };
+  }
+
+  function sendWebRtcSignal(targetId, data) {
+    if (!state.activeRoom || !targetId) return;
+    if (state.wsConnected && state.ws?.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: 'webrtc_signal', targetId, data }));
+      return;
+    }
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      fetch('/api/rooms/event', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'webrtc_signal',
+          roomId: state.activeRoom.id,
+          senderId: state.user.id,
+          fromId: state.user.id,
+          targetId,
+          data
+        })
+      }).catch(() => {});
+    }
+  }
+
+  function reclassifyPeerStreams(peer) {
+    let foundScreen = null;
+    let foundCam = null;
+
+    for (const stream of peer.incomingStreams.values()) {
+      const liveTracks = stream.getTracks().filter((t) => t.readyState === 'live');
+      if (liveTracks.length === 0) continue;
+      if (peer.screenStreamId && stream.id === peer.screenStreamId) {
+        foundScreen = stream;
+      } else {
+        foundCam = stream;
+      }
+    }
+
+    peer.camStream = foundCam;
+    if (foundScreen) {
+      peer.screenStream = foundScreen;
+      renderRemoteScreenStream(peer.id, foundScreen);
+    } else if (peer.screenStream) {
+      peer.screenStream = null;
+      clearRemoteScreen(peer.id);
+    }
+    renderTiles();
+  }
+
+  function renderRemoteScreenStream(peerId, stream) {
+    if (!state.activeRoom) return;
+    const v = $('localVideoPlayer');
+    if (v.srcObject !== stream || state.remoteScreenOwnerId !== peerId) {
+      resetStreamLayers(true);
+      state.remoteScreenOwnerId = peerId;
+      state.streamMode = 'screen_remote';
+      state.hasLocalVideo = true;
+      v.classList.remove('hidden');
+      v.srcObject = stream;
+      v.muted = false;
+      const peerMember = state.participants.find((p) => p.id === peerId);
+      const who = peerMember ? (peerMember.rawName || peerMember.name) : 'Un participant';
+      updateSourceBadge(`Écran partagé par ${who}`);
+      pushSystemMessage(`🖥 Réception en direct de l’écran de ${who} !`);
+    }
+    v.play().catch(() => {
+      v.muted = true;
+      v.play().catch(() => {});
+      toast('Écran partagé reçu ! Appuyez sur la vidéo pour activer le son.', 'info');
+    });
+  }
+
+  function clearRemoteScreen(peerId) {
+    if (state.remoteScreenOwnerId && (!peerId || state.remoteScreenOwnerId === peerId)) {
+      state.remoteScreenOwnerId = null;
+      if (state.activeRoom && state.streamMode === 'screen_remote') {
+        applyStreamSource('demo', '', '', false);
+        toast('Le partage d’écran est terminé.');
+      }
+    }
+  }
+
+  function closePeer(peerId) {
+    const peer = state.peers.get(peerId);
+    if (!peer) return;
+    try { peer.pc.close(); } catch (_) {}
+    state.peers.delete(peerId);
+    clearRemoteScreen(peerId);
+  }
+
+  function closeAllPeers() {
+    for (const peerId of Array.from(state.peers.keys())) {
+      closePeer(peerId);
+    }
+    state.remoteScreenOwnerId = null;
+  }
+
+  function attachLocalTracksToPeer(peer) {
+    const desired = [];
+    if (state.localStream) {
+      for (const track of state.localStream.getTracks()) {
+        if (track.readyState === 'live') desired.push({ track, stream: state.localStream });
+      }
+    }
+    if (state.screenStream) {
+      for (const track of state.screenStream.getTracks()) {
+        if (track.readyState === 'live') desired.push({ track, stream: state.screenStream });
+      }
+    }
+
+    let changed = false;
+    const senders = peer.pc.getSenders();
+    for (const sender of senders) {
+      if (sender.track && !desired.some((d) => d.track.id === sender.track.id)) {
+        try {
+          peer.pc.removeTrack(sender);
+          changed = true;
+        } catch (_) {}
+      }
+    }
+    for (const { track, stream } of desired) {
+      if (!senders.some((s) => s.track && s.track.id === track.id)) {
+        try {
+          peer.pc.addTrack(track, stream);
+          changed = true;
+        } catch (_) {}
+      }
+    }
+    return changed;
+  }
+
+  async function negotiatePeer(peer) {
+    if (!peer || peer.makingOffer) return;
+    if (peer.pc.signalingState !== 'stable') {
+      peer.needsRenegotiate = true;
+      return;
+    }
+    try {
+      peer.makingOffer = true;
+      peer.needsRenegotiate = false;
+      sendWebRtcSignal(peer.id, { kind: 'stream_meta', ...getLocalStreamMeta() });
+      await peer.pc.setLocalDescription();
+      sendWebRtcSignal(peer.id, {
+        kind: 'sdp',
+        sdp: peer.pc.localDescription,
+        streamMeta: getLocalStreamMeta()
+      });
+    } catch (_) {
+    } finally {
+      peer.makingOffer = false;
+      if (peer.needsRenegotiate && peer.pc.signalingState === 'stable') {
+        negotiatePeer(peer);
+      }
+    }
+  }
+
+  function renegotiateAllPeers(notifyScreenStopped = false) {
+    if (!state.activeRoom) return;
+    const meta = getLocalStreamMeta();
+    for (const peer of state.peers.values()) {
+      if (notifyScreenStopped) {
+        sendWebRtcSignal(peer.id, { kind: 'screen_stopped', ...meta });
+      } else {
+        sendWebRtcSignal(peer.id, { kind: 'stream_meta', ...meta });
+      }
+      const changed = attachLocalTracksToPeer(peer);
+      if (changed) negotiatePeer(peer);
+    }
+  }
+
+  function getOrCreatePeer(peerId) {
+    if (!peerId || peerId === myPeerId() || String(peerId).startsWith('sim-')) return null;
+    if (state.peers.has(peerId)) return state.peers.get(peerId);
+    if (typeof RTCPeerConnection === 'undefined') return null;
+
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const peer = {
+      id: peerId,
+      pc,
+      polite: String(myPeerId()) > String(peerId),
+      makingOffer: false,
+      ignoreOffer: false,
+      needsRenegotiate: false,
+      pendingIce: [],
+      incomingStreams: new Map(),
+      camStreamId: null,
+      screenStreamId: null,
+      camStream: null,
+      screenStream: null
+    };
+    state.peers.set(peerId, peer);
+
+    pc.onicecandidate = (e) => {
+      if (e.candidate) {
+        sendWebRtcSignal(peerId, { kind: 'ice', candidate: e.candidate });
+      }
+    };
+
+    pc.ontrack = (e) => {
+      const stream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+      peer.incomingStreams.set(stream.id, stream);
+      e.track.onended = () => reclassifyPeerStreams(peer);
+      reclassifyPeerStreams(peer);
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        clearRemoteScreen(peerId);
+      }
+    };
+
+    if (attachLocalTracksToPeer(peer)) {
+      negotiatePeer(peer);
+    }
+    return peer;
+  }
+
+  function syncPeersWithMembers(members) {
+    if (!state.activeRoom) return;
+    const validIds = new Set();
+    for (const m of members) {
+      if (!m || !m.id || m.id === myPeerId() || String(m.id).startsWith('sim-')) continue;
+      validIds.add(m.id);
+      getOrCreatePeer(m.id);
+    }
+    for (const existingId of Array.from(state.peers.keys())) {
+      if (!validIds.has(existingId)) closePeer(existingId);
+    }
+  }
+
+  async function handleWebRtcSignal(fromId, data) {
+    if (!state.activeRoom || !data || !fromId || fromId === myPeerId()) return;
+    const peer = getOrCreatePeer(fromId);
+    if (!peer) return;
+
+    if (data.kind === 'stream_meta') {
+      peer.camStreamId = data.camStreamId || null;
+      peer.screenStreamId = data.screenStreamId || null;
+      reclassifyPeerStreams(peer);
+      return;
+    }
+
+    if (data.kind === 'screen_stopped') {
+      peer.screenStreamId = null;
+      peer.screenStream = null;
+      clearRemoteScreen(fromId);
+      reclassifyPeerStreams(peer);
+      return;
+    }
+
+    if (data.kind === 'sdp' && data.sdp) {
+      if (data.streamMeta) {
+        peer.camStreamId = data.streamMeta.camStreamId || null;
+        peer.screenStreamId = data.streamMeta.screenStreamId || null;
+      }
+      const desc = data.sdp;
+      const collision = desc.type === 'offer' && (peer.makingOffer || peer.pc.signalingState !== 'stable');
+      peer.ignoreOffer = !peer.polite && collision;
+      if (peer.ignoreOffer) return;
+
+      try {
+        await peer.pc.setRemoteDescription(new RTCSessionDescription(desc));
+        while (peer.pendingIce.length > 0) {
+          const cand = peer.pendingIce.shift();
+          await peer.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        }
+        if (desc.type === 'offer') {
+          attachLocalTracksToPeer(peer);
+          await peer.pc.setLocalDescription();
+          sendWebRtcSignal(fromId, {
+            kind: 'sdp',
+            sdp: peer.pc.localDescription,
+            streamMeta: getLocalStreamMeta()
+          });
+        }
+        reclassifyPeerStreams(peer);
+      } catch (_) {}
+      return;
+    }
+
+    if (data.kind === 'ice' && data.candidate) {
+      if (!peer.pc.remoteDescription) {
+        peer.pendingIce.push(data.candidate);
+      } else {
+        peer.pc.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(() => {});
+      }
+    }
   }
 
   async function checkUrlInviteParam() {
@@ -811,6 +1154,7 @@
       }).catch(() => {});
     }
     stopMedia();
+    closeAllPeers();
     resetStreamLayers();
     clearInterval(state.roomTick);
     clearInterval(state.httpPollTimer);
@@ -835,17 +1179,24 @@
     $('activeSourceBadge').textContent = `Source : ${label}`;
   }
 
-  function resetStreamLayers() {
+  function resetStreamLayers(preserveRemoteScreen = false) {
     cancelAnimationFrame(state.canvasAnim);
     clearInterval(state.syncTimer);
     clearInterval(state.syncCountdownTimer);
+    if (!preserveRemoteScreen) {
+      state.remoteScreenOwnerId = null;
+    }
     if (state.hlsInstance) {
       state.hlsInstance.destroy();
       state.hlsInstance = null;
     }
+    const hadScreen = Boolean(state.screenStream);
     if (state.screenStream) {
       state.screenStream.getTracks().forEach((t) => t.stop());
       state.screenStream = null;
+    }
+    if (hadScreen) {
+      renegotiateAllPeers(true);
     }
     const v = $('localVideoPlayer');
     v.onerror = null;
@@ -1076,8 +1427,9 @@
       v.muted = true;
       v.play().catch(() => {});
       updateSourceBadge('Partage d’écran en direct');
-      pushSystemMessage(`🖥 ${state.user.name} partage son écran sur cet appareil.${!state.wsConnected ? ' (Pour que les autres téléphones voient votre écran, utilisez Source Streaming YouTube/MP4 ou Mode Synchro, ou hébergez le site en HTTPS sur Render).' : ''}`);
-      toast('Partage d’écran actif sur cet appareil !', 'ok');
+      renegotiateAllPeers(false);
+      pushSystemMessage(`🖥 ${state.user.name} partage son écran en direct dans la room !`);
+      toast('Partage d’écran actif en direct !', 'ok');
       stream.getVideoTracks()[0].onended = () => {
         if (state.activeRoom && state.streamMode === 'screen') {
           applyStreamSource('demo', '', '', false);
@@ -1123,11 +1475,18 @@
     $('tilesSummary').textContent = `Affichage : ${visible.length} / ${maxVisible} caméras (${state.deviceMode === 'desktop' ? 'Ordinateur' : 'Smartphone / Tablette'})`;
     $('membersCount').textContent = state.participants.length;
 
-    grid.innerHTML = visible.map((p) => `
+    grid.innerHTML = visible.map((p) => {
+      const remotePeer = !p.isSelf ? state.peers.get(p.id) : null;
+      const remoteCam = remotePeer?.camStream || null;
+      const hasRemoteVideo = Boolean(remoteCam && remoteCam.getVideoTracks().some((t) => t.readyState === 'live'));
+      const hasRemoteAudio = Boolean(remoteCam && remoteCam.getAudioTracks().some((t) => t.readyState === 'live'));
+      return `
       <div class="video-tile ${p.camOn ? 'cam-on' : ''} ${p.speaking ? 'speaking' : ''}" data-tile="${p.id}">
         ${p.isSelf && p.camOn && state.localStream
           ? `<video id="selfCamVideo" autoplay muted playsinline></video>`
-          : `<div class="tile-avatar" style="background:${p.color};">${initials(p.rawName || p.name)}</div>`
+          : !p.isSelf && p.camOn && hasRemoteVideo
+            ? `<video data-remote-video="${p.id}" autoplay playsinline></video>`
+            : `<div class="tile-avatar" style="background:${p.color};">${initials(p.rawName || p.name)}</div>${!p.isSelf && hasRemoteAudio ? `<audio data-remote-audio="${p.id}" autoplay playsinline></audio>` : ''}`
         }
         ${p.camOn ? `<span class="tile-cam-badge">${p.speaking ? 'PARLE • CAM' : 'CAM'}</span>` : ''}
         ${state.isAdmin && !p.isSelf
@@ -1139,13 +1498,27 @@
           <span>${p.mutedByAdmin ? '🔇' : p.micOn || p.speaking ? '🎙' : ''}</span>
         </div>
       </div>
-    `).join('');
+    `;
+    }).join('');
 
     // Re-attach real webcam stream if active
     const selfVideo = $('selfCamVideo');
     if (selfVideo && state.localStream) {
       selfVideo.srcObject = state.localStream;
     }
+    grid.querySelectorAll('[data-remote-video], [data-remote-audio]').forEach((el) => {
+      const pid = el.getAttribute('data-remote-video') || el.getAttribute('data-remote-audio');
+      const peer = state.peers.get(pid);
+      const member = state.participants.find((x) => x.id === pid);
+      if (peer?.camStream) {
+        if (el.srcObject !== peer.camStream) el.srcObject = peer.camStream;
+        el.muted = Boolean(member?.mutedByAdmin);
+        el.play().catch(() => {
+          el.muted = true;
+          el.play().catch(() => {});
+        });
+      }
+    });
 
     // Bind admin quick kick
     grid.querySelectorAll('[data-kick-id]').forEach((btn) => {
@@ -1477,8 +1850,29 @@
     return stream;
   }
 
+  function syncLocalMediaTracks(renegotiate = false) {
+    const self = state.participants.find((p) => p.isSelf);
+    if (state.localStream) {
+      state.localStream.getVideoTracks().forEach((t) => { t.enabled = Boolean(state.camOn); });
+      state.localStream.getAudioTracks().forEach((t) => { t.enabled = Boolean(state.micOn && !self?.mutedByAdmin); });
+    }
+    if (state.activeRoom) {
+      broadcast({
+        type: 'media_state',
+        roomId: state.activeRoom.id,
+        memberId: myPeerId(),
+        senderId: myPeerId(),
+        camOn: state.camOn,
+        micOn: state.micOn,
+        speaking: Boolean(self?.speaking)
+      });
+    }
+    if (renegotiate) renegotiateAllPeers(false);
+  }
+
   function stopMedia() {
     if (state.vadTimer) clearInterval(state.vadTimer);
+    const hadStream = Boolean(state.localStream);
     if (state.localStream) {
       state.localStream.getTracks().forEach((t) => t.stop());
       state.localStream = null;
@@ -1489,6 +1883,7 @@
     }
     state.micOn = false;
     state.camOn = false;
+    syncLocalMediaTracks(hadStream);
     updateMediaButtons();
   }
 
@@ -1507,6 +1902,7 @@
       self.micOn = false;
       self.speaking = false;
       if (state.vadTimer) clearInterval(state.vadTimer);
+      syncLocalMediaTracks(false);
       updateMediaButtons();
       renderTiles();
       return;
@@ -1519,10 +1915,12 @@
       self.micOn = true;
       self.camOn = false;
       setupVoiceActivityDetection(stream);
+      syncLocalMediaTracks(true);
       toast('Micro actif : votre caméra s’activera automatiquement dès que vous parlez !', 'ok');
     } catch (err) {
       state.micOn = true;
       self.micOn = true;
+      syncLocalMediaTracks(false);
       const reason = !window.isSecureContext
         ? 'Micro bloqué par le téléphone sur http:// non sécurisé — utilisez https:// (Render.com) pour le vrai micro.'
         : 'Micro simulé (autorisation micro refusée ou absente). Utilisez « Simuler parole ».';
@@ -1538,20 +1936,25 @@
     if (state.camOn) {
       state.camOn = false;
       self.camOn = false;
+      syncLocalMediaTracks(false);
       updateMediaButtons();
       renderTiles();
       return;
     }
+    let addedNewStream = false;
     try {
       if (!state.localStream || state.localStream.getVideoTracks().length === 0) {
         const stream = await ensureMediaStream(true, state.micOn);
+        addedNewStream = true;
         if (state.micOn) setupVoiceActivityDetection(stream);
       }
       state.camOn = true;
       self.camOn = true;
+      syncLocalMediaTracks(addedNewStream);
     } catch (err) {
       state.camOn = true;
       self.camOn = true;
+      syncLocalMediaTracks(false);
       const reason = !window.isSecureContext
         ? 'Caméra bloquée sur téléphone en http:// (securisé HTTPS requis — ex. Render.com). Avatar affiché en mode démo.'
         : (err?.name === 'NotAllowedError'
@@ -1588,6 +1991,7 @@
             state.camOn = true;
             updateMediaButtons();
           }
+          syncLocalMediaTracks(false);
           renderTiles();
         }
       }, 220);
